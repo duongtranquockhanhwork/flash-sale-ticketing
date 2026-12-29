@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Flash sale box office</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%23182742' d='M1 3h14v3a2 2 0 0 0 0 4v3H1v-3a2 2 0 0 0 0-4z'/></svg>" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1 id="sale-name">Loading</h1>
+        <p id="sale-status" role="status"></p>
+      </div>
+      <form id="controls" hidden>
+        <button type="button" id="new-sale">Start a new sale</button>
+        <label>
+          Crowd
+          <select id="bot-count">
+            <option value="500">500 buyers</option>
+            <option value="3000" selected>3,000 buyers</option>
+            <option value="10000">10,000 buyers</option>
+          </select>
+        </label>
+        <button type="button" id="send-bots">Send the crowd</button>
+      </form>
+    </header>
+
+    <main>
+      <section aria-label="Tickets">
+        <ul class="legend">
+          <li><i class="cell sold"></i>Sold</li>
+          <li><i class="cell processing"></i>Paying</li>
+          <li><i class="cell held"></i>Held</li>
+          <li><i class="cell"></i>Available</li>
+        </ul>
+        <div id="tiers"></div>
+      </section>
+
+      <aside>
+        <section class="stub" id="purchase" aria-live="polite"></section>
+
+        <section>
+          <h2>Recounted from the database</h2>
+          <dl id="audit"></dl>
+          <p id="verdict"></p>
+        </section>
+
+        <section>
+          <h2>At the gate</h2>
+          <dl id="gate"></dl>
+        </section>
+      </aside>
+    </main>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

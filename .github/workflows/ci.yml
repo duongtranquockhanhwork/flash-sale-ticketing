@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run infra
+      - run: npm test
+
+  load:
+    name: Sale against the full stack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: docker compose up -d --build --wait
+      - run: curl --fail --silent --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/readyz
+      # Fails if a single ticket is oversold or a card is charged twice.
+      - run: npm run loadtest -- --buyers 5000 --concurrency 100
+      - if: failure()
+        run: docker compose logs
