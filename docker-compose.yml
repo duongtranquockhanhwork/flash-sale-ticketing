@@ -37,6 +37,12 @@ services:
     depends_on: &ready
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+    # Lets "docker compose up --wait" return only once the API answers.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/readyz"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
 
   worker:
     build: .
