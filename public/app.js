@@ -1,262 +1,449 @@
+/**
+ * The box office as a buyer sees it. There is one `state`, update() changes it and
+ * render() draws it. A purchase walks through these steps, see [data-step]:
+ *
+ *   line > pick > hold > paying > ticket
+ *
+ * The server is right about everything: after a reload, a lost connection or a
+ * restart, sync() asks it where this buyer stands and goes on from there.
+ */
+import { api, now, until } from './api.js';
+import { Backstage } from './backstage.js';
+import {
+  clock,
+  known,
+  money,
+  name,
+  number,
+  showTime,
+  switchLanguage,
+  t,
+  translatePage,
+} from './i18n.js';
+import { html } from './svg.js';
+import { Venue } from './venue.js';
+
 const $ = (id) => document.getElementById(id);
-const money = new Intl.NumberFormat('en-US');
 const BUCKETS = ['sold', 'processing', 'held', 'available'];
 
-let sale = null;
-let snapshot = null;
-let clockOffset = 0; // server time minus browser time
-let feed = null;
-// { step: 'pick' | 'hold' | 'paying' | 'paid', message, hold, order }
-let purchase = { step: 'pick' };
+const NOBODY = {
+  step: 'line',
+  line: null, // { place, turnAt }
+  hold: null, // { holdId, tierId, quantity, expiresAt }
+  order: null, // the one that is being paid, or was just paid
+  orders: [], // everything this buyer has paid for
+  tierId: null,
+  quantity: 1,
+  busy: false, // a request of this buyer is on its way
+  slow: false, // the bank takes its time
+  problem: null, // key of a text in i18n.js
+};
+let state = { sale: null, counts: null, lostAt: null, newer: false, ...NOBODY };
 
-async function api(method, path, { body, headers } = {}) {
-  const res = await fetch(path, {
-    method,
-    headers: {
-      authorization: `Bearer ${sessionStorage.token ?? ''}`,
-      ...(body && { 'content-type': 'application/json' }),
-      ...headers,
-    },
-    body: body && JSON.stringify(body),
-  });
-  const data = res.status === 204 ? null : await res.json();
-  if (!res.ok) throw new Error(data.message ?? 'Something went wrong');
-  return data;
+let venue = null;
+let feed = null;
+const backstage = new Backstage(openSale);
+
+function update(changes) {
+  const before = state.step;
+  state = { ...state, ...changes };
+  const moved = state.step !== before;
+  const focused = moved && $('stub').contains(document.activeElement);
+  render();
+  if (focused) $('stub-title').focus(); // what had the focus is gone
+  if (moved || changes.problem) announce();
 }
 
-async function loadSale() {
-  const next = await api('GET', '/api/sales/current');
-  clockOffset = next.serverTime - Date.now();
-  if (next.id === sale?.id) return;
-  sale = next;
-  snapshot = null;
-  purchase = { step: 'pick' };
-  $('sale-name').textContent = sale.name;
-  $('controls').hidden = !sale.demo;
-  renderTiers();
-  renderPurchase();
+// ---------------------------------------------------------------- the sale
+
+async function openSale() {
+  const sale = await api('GET', '/api/sales/current', { attempts: Number.POSITIVE_INFINITY }).catch(
+    (err) => err,
+  );
+  if (sale instanceof Error) {
+    setTimeout(openSale, 3_000); // nothing on sale yet
+    $('sale-status').textContent = t('noSale');
+    return;
+  }
+  if (sale.id !== state.sale?.id) enter(sale);
+  else if (feed.readyState === EventSource.CLOSED) watch(sale);
+}
+
+function enter(sale) {
+  state = { ...state, ...NOBODY, sale, counts: null, newer: false };
+  venue = new Venue($('venue'), sale.tiers, (tierId) => {
+    if (state.step === 'pick') update({ tierId, quantity: 1 });
+  });
+  backstage.enter(sale);
+  drawTiers();
+  translate();
+  watch(sale);
+  begin(sync);
+}
+
+function watch(sale) {
   feed?.close();
   feed = new EventSource(`/api/sales/${sale.id}/live`);
-  feed.onmessage = (event) => {
-    snapshot = JSON.parse(event.data);
-    renderCounts();
+  backstage.listen(feed);
+  feed.addEventListener('counts', ({ data }) => {
+    const counts = JSON.parse(data);
+    const rebuilt = state.counts && state.counts.epoch !== counts.epoch;
+    update({ counts });
+    venue.update(counts.tiers);
+    backstage.counts(counts, now());
+    // Holds and places in line are gone, orders are not.
+    if (rebuilt && state.step !== 'paying' && state.step !== 'ticket') begin(sync);
+  });
+  feed.addEventListener('current', ({ data }) => {
+    if (JSON.parse(data) === sale.id) return;
+    // Do not pull the tickets out of somebody's hands.
+    if (['hold', 'paying', 'ticket'].includes(state.step)) update({ newer: true });
+    else openSale();
+  });
+  feed.onopen = () => update({ lostAt: null });
+  feed.onerror = () => {
+    update({ lostAt: state.lostAt ?? Date.now() });
+    // The browser connects again by itself, unless it got an answer it did not expect.
+    if (feed.readyState === EventSource.CLOSED) setTimeout(openSale, 2_000);
   };
-  refreshAudit();
 }
 
-const now = () => Date.now() + clockOffset;
-const isOpen = () => now() >= Date.parse(sale.opensAt);
+// ---------------------------------------------------------------- the buyer
 
-function element(tag, props = {}, ...children) {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children);
-  return node;
-}
+let current = new AbortController();
 
-function renderTiers() {
-  $('tiers').replaceChildren(
-    ...sale.tiers.map((tier) => {
-      const quantity = element('select', { ariaLabel: `Number of ${tier.name} tickets` });
-      for (let n = 1; n <= sale.maxPerUser; n++) quantity.append(element('option', {}, String(n)));
-      const cells = element('div', { className: 'cells', ariaHidden: 'true' });
-      for (let i = 0; i < tier.capacity; i++) cells.append(element('i', { className: 'cell' }));
-      return element(
-        'article',
-        { className: 'tier', id: `tier-${tier.id}` },
-        element(
-          'div',
-          { className: 'tier-head' },
-          element('h2', {}, tier.name),
-          element('span', {}, `${money.format(tier.priceVnd)} ₫`),
-          element('span', { className: 'left' }),
-          quantity,
-          element('button', {
-            textContent: 'Hold tickets',
-            onclick: () => hold(tier, Number(quantity.value)),
-          }),
-        ),
-        cells,
-      );
-    }),
-  );
-}
-
-function renderCounts() {
-  for (const tier of sale.tiers) {
-    const counts = snapshot.tiers[tier.id];
-    const node = $(`tier-${tier.id}`);
-    node.querySelector('.left').textContent =
-      counts.available > 0 ? `${counts.available} of ${tier.capacity} left` : 'None left right now';
-    const states = BUCKETS.flatMap((b) => Array(Math.max(0, counts[b])).fill(b));
-    [...node.querySelectorAll('.cell')].forEach((cell, i) => {
-      const className = `cell ${states[i] ?? ''}`;
-      if (cell.className !== className) cell.className = className;
-    });
-  }
-  const { stats } = snapshot;
-  renderList('gate', [
-    ['Holds granted', stats.held],
-    ['Turned away, sold out', stats.soldOut],
-    ['Holds that expired', stats.expired],
-  ]);
-}
-
-function renderList(id, rows) {
-  $(id).replaceChildren(
-    ...rows.flatMap(([name, value]) => [
-      element('dt', {}, name),
-      element('dd', {}, money.format(value)),
-    ]),
-  );
-}
-
-async function refreshAudit() {
-  const result = await api('GET', `/api/sales/${sale.id}/audit`);
-  const sum = (field) => result.tiers.reduce((total, tier) => total + tier[field], 0);
-  renderList('audit', [
-    ['Tickets that exist', sum('capacity')],
-    ['Tickets issued', sum('tickets')],
-    ['Orders paid', result.orders.paid],
-    ['Cards charged', result.approvedCharges],
-    ['Cards declined', result.orders.failed],
-  ]);
-  const ok = result.violations.length === 0;
-  $('verdict').textContent = ok ? 'Nothing oversold' : result.violations.join('. ');
-  $('verdict').className = ok ? '' : 'bad';
-}
-
-async function hold(tier, quantity) {
+/** Does the next thing for this buyer, and stops whatever was going on before. */
+async function begin(task) {
+  current.abort();
+  current = new AbortController();
+  const { signal } = current;
+  const { sale } = state;
+  const visit = {
+    sale,
+    wait: (time) => until(time, signal),
+    ask: async (method, path, options) => {
+      const data = await api(method, path, { ...options, signal });
+      signal.throwIfAborted();
+      return data;
+    },
+  };
   try {
-    const held = await api('POST', `/api/sales/${sale.id}/holds`, {
-      body: { tierId: tier.id, quantity },
-    });
-    // One key per checkout: pressing Pay again can never buy twice.
-    purchase = { step: 'hold', hold: { ...held, tier, key: crypto.randomUUID() } };
+    await task(visit);
   } catch (err) {
-    purchase = { ...purchase, message: err.message };
+    if (signal.aborted) return;
+    console.error(err);
+    update({ busy: false, problem: 'UNAVAILABLE' });
+    setTimeout(() => signal.aborted || begin(sync), 3_000);
   }
-  renderPurchase();
 }
 
-async function cancel() {
-  await api('DELETE', `/api/sales/${sale.id}/holds/${purchase.hold.holdId}`);
-  purchase = { step: 'pick' };
-  renderPurchase();
+/** Asks the server where this buyer stands. */
+async function sync(visit) {
+  const mine = await visit.ask('GET', `/api/sales/${visit.sale.id}/mine`);
+  update({ orders: mine.orders.filter((order) => order.status === 'paid') });
+  const pending = mine.orders.find((order) => order.status === 'pending');
+  if (pending) return waitForBank(visit, pending);
+  if (mine.hold?.expiresAt > now()) return update({ step: 'hold', busy: false, hold: mine.hold });
+  if (state.step === 'hold') update({ problem: 'HOLD_LOST' });
+  return lineUp(visit);
 }
 
-async function pay(paymentToken) {
-  const { hold: held } = purchase;
-  const saleId = sale.id;
-  purchase = { step: 'paying', hold: held };
-  renderPurchase();
+/** Waits for the opening, and for this buyer's turn if there is a waiting room. */
+async function lineUp({ sale, ask, wait }) {
+  for (;;) {
+    const line = sale.admitPerSecond
+      ? await ask('POST', `/api/sales/${sale.id}/line`)
+      : { place: 0, turnAt: Date.parse(sale.opensAt) };
+    if (line.turnAt <= now() && line.place !== null) break;
+    update({ step: 'line', line, busy: false });
+    // Before the opening the turn is the opening itself, and then there is a place
+    // to ask for. It is drawn already, so nobody loses by not asking all at once.
+    await wait(Math.max(line.turnAt, now()) + (line.place === null ? Math.random() * 500 : 0));
+  }
+  const has = (id) => state.counts?.tiers[id].available > 0;
+  const tierId = has(state.tierId) ? state.tierId : sale.tiers.find((tier) => has(tier.id))?.id;
+  update({ step: 'pick', busy: false, tierId: tierId ?? state.tierId });
+}
+
+async function holdTickets(visit) {
+  const { tierId, quantity } = state;
+  update({ busy: true, problem: null });
   try {
-    let order = await api('POST', '/api/orders', {
-      headers: { 'idempotency-key': held.key },
-      body: { saleId, holdId: held.holdId, paymentToken },
-    });
-    while (order.status === 'pending') {
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      order = await api('GET', `/api/orders/${order.id}`);
+    const body = { tierId, quantity };
+    const hold = await visit.ask('POST', `/api/sales/${visit.sale.id}/holds`, { body });
+    update({ step: 'hold', busy: false, hold, tierId });
+  } catch (err) {
+    if (['SOLD_OUT', 'LIMIT_EXCEEDED'].includes(err.code)) {
+      return update({ busy: false, problem: err.code });
     }
-    purchase =
-      order.status === 'paid'
-        ? { step: 'paid', hold: held, order }
-        : { step: 'pick', message: 'The card was declined. Your tickets are back on sale.' };
+    if (!(err.status < 500) || err.status === 0) throw err;
+    return sync(visit); // not open, not in line, or already holding something else
+  }
+}
+
+async function giveBack(visit) {
+  update({ busy: true });
+  await visit.ask('DELETE', `/api/sales/${visit.sale.id}/holds/${state.hold.holdId}`);
+  return lineUp(visit);
+}
+
+async function runOutOfTime(visit) {
+  update({ busy: true, problem: 'HOLD_EXPIRED' });
+  return lineUp(visit);
+}
+
+async function pay(visit) {
+  const { holdId } = state.hold;
+  const paymentToken = $('checkout').elements.card.value;
+  update({ step: 'paying', problem: null, slow: false });
+  let order;
+  try {
+    order = await visit.ask('POST', '/api/orders', {
+      // One key per hold: however often this is sent, there is one order.
+      headers: { 'idempotency-key': holdId },
+      body: { saleId: visit.sale.id, holdId, paymentToken },
+      attempts: Number.POSITIVE_INFINITY,
+    });
   } catch (err) {
-    purchase = { step: 'pick', message: err.message };
+    if (!err.status) throw err;
+    update({ problem: known(err.code) ? err.code : 'HOLD_LOST' });
+    return sync(visit);
   }
-  renderPurchase();
+  return waitForBank(visit, order);
 }
 
-function renderPurchase() {
-  const { step, message, hold: held, order } = purchase;
-  const what = held && `${held.quantity} × ${held.tier.name}`;
-  const parts = [];
-  if (step === 'pick') {
-    parts.push(element('h2', {}, 'Your tickets'));
-    parts.push(
-      element('p', {}, `Hold up to ${sale.maxPerUser} tickets, then pay before time runs out.`),
-    );
-  } else if (step === 'hold') {
-    parts.push(element('h2', {}, what));
-    parts.push(element('p', { className: 'big', id: 'countdown' }));
-    parts.push(
-      element(
-        'div',
-        { className: 'actions' },
-        element('button', {
-          className: 'primary',
-          textContent: `Pay ${money.format(held.quantity * held.tier.priceVnd)} ₫`,
-          onclick: () => pay('tok_ok'),
-        }),
-        element('button', {
-          textContent: 'Pay with a card that is declined',
-          onclick: () => pay('tok_decline'),
-        }),
-        element('button', {
-          textContent: 'Pay while the bank times out',
-          onclick: () => pay('tok_timeout'),
-        }),
-        element('button', { textContent: 'Give the tickets back', onclick: cancel }),
-      ),
-    );
-  } else if (step === 'paying') {
-    parts.push(element('h2', {}, what));
-    parts.push(element('p', { className: 'big' }, 'Paying'));
-    parts.push(element('p', {}, 'The tickets stay yours until the bank answers.'));
-  } else {
-    parts.push(element('h2', {}, what));
-    parts.push(element('p', { className: 'big' }, `No. ${order.tickets.join(', ')}`));
-    parts.push(element('p', {}, `Paid ${money.format(order.amountVnd)} ₫`));
+async function waitForBank({ sale, ask, wait }, order) {
+  const started = now();
+  update({ step: 'paying', order, slow: false });
+  while (order.status === 'pending') {
+    const waited = now() - started;
+    if (waited > 3_000 && !state.slow) update({ slow: true });
+    await wait(now() + Math.min(300 + waited / 5, 1_500));
+    order = await ask('GET', `/api/orders/${order.id}`, { attempts: Number.POSITIVE_INFINITY });
   }
-  if (message) parts.push(element('p', { className: 'error' }, message));
-  $('purchase').replaceChildren(...parts);
-  tick();
+  if (order.status === 'paid') {
+    return update({ step: 'ticket', order, orders: [...state.orders, order] });
+  }
+  update({ problem: 'DECLINED' });
+  return lineUp({ sale, ask, wait });
 }
 
-function tick() {
+// ---------------------------------------------------------------- the page
+
+const tierOf = (id) => state.sale.tiers.find((tier) => tier.id === id);
+const bought = () => state.orders.reduce((sum, order) => sum + order.quantity, 0);
+const setText = (id, text) => {
+  if ($(id).textContent !== text) $(id).textContent = text;
+};
+
+function total(bucket) {
+  return Object.values(state.counts?.tiers ?? {}).reduce((sum, tier) => sum + tier[bucket], 0);
+}
+
+/** Draws the state. Also runs four times per second, for the clocks. */
+function render() {
+  const { sale, counts, step, lostAt, newer, problem } = state;
   if (!sale) return;
-  const seconds = Math.ceil((Date.parse(sale.opensAt) - now()) / 1000);
-  $('sale-status').textContent = isOpen()
-    ? `On sale now. Holds last ${sale.holdSeconds} seconds.`
-    : `Opens in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
-  for (const button of document.querySelectorAll('.tier button')) {
-    button.disabled = !isOpen() || purchase.step === 'hold' || purchase.step === 'paying';
+  const opensIn = Date.parse(sale.opensAt) - now();
+  const soldOut = counts && total('sold') === sale.tiers.reduce((sum, t) => sum + t.capacity, 0);
+
+  const connected = !lostAt || Date.now() - lostAt < 1_500;
+  setText(
+    'sale-status',
+    !connected
+      ? t('offline')
+      : opensIn > 0
+        ? t('opensIn', clock(opensIn))
+        : t(soldOut ? 'soldOut' : 'onSale'),
+  );
+  $('sale-status').classList.toggle('lit', connected && opensIn <= 0 && !soldOut);
+  for (const bucket of BUCKETS) setText(`count-${bucket}`, number(total(bucket)));
+  for (const { id, name: tierName, capacity } of sale.tiers) {
+    const { available, sold } = counts?.tiers[id] ?? { available: capacity, sold: 0 };
+    const left = sold === capacity ? t('soldOut') : t('left', available);
+    setText(`left-${id}`, available > 0 || sold === capacity ? left : t('noneLeft'));
+    venue.label(id, `${name(tierName)}, ${left.toLowerCase()}`);
   }
-  if (purchase.step === 'hold') {
-    const left = Math.ceil((purchase.hold.expiresAt - now()) / 1000);
-    if (left > 0) {
-      $('countdown').textContent = `${left} s to pay`;
-    } else {
-      purchase = { step: 'pick', message: 'Time ran out. The tickets went back on sale.' };
-      renderPurchase();
-    }
+
+  $('newer').hidden = !newer;
+  $('notice').hidden = !problem;
+  if (problem) setText('notice', t(problem));
+  for (const panel of $('stub').querySelectorAll('[data-step]')) {
+    panel.hidden = panel.dataset.step !== step;
   }
+  const { title, tab } = steps[step]({ opensIn, soldOut });
+  setText('stub-title', title);
+  document.title = [tab, sale.name].filter(Boolean).join(' · ');
+
+  const others = state.orders.filter((order) => step !== 'ticket' || order !== state.order);
+  $('mine').hidden = others.length === 0;
+  setText(
+    'mine',
+    t(
+      'myTickets',
+      others
+        .map(({ tierId, tickets }) => {
+          return t('numbers', name(tierOf(tierId).name), tickets.join(', '));
+        })
+        .join('; '),
+    ),
+  );
 }
 
-function demoAction(button, action) {
-  button.onclick = async () => {
-    button.disabled = true;
-    try {
-      await action();
-    } catch (err) {
-      $('sale-status').textContent = err.message;
-    } finally {
-      button.disabled = false;
+/** Fills in the panel of a step, returns its title and what to show in the browser tab. */
+const steps = {
+  line({ opensIn }) {
+    const { sale, line, counts } = state;
+    const wait = (line?.turnAt ?? 0) - now();
+    if (!line || (opensIn > 0 && !sale.admitPerSecond)) {
+      setText('line-label', opensIn > 0 ? t('ticketsOnSaleIn') : '');
+      setText('line-number', opensIn > 0 ? clock(opensIn) : '');
+      setText('line-turn', '');
+      setText('line-note', '');
+      return { title: t(opensIn > 0 ? 'opensSoon' : 'oneMoment'), tab: null };
     }
-  };
+    if (line.place === null) {
+      setText('line-label', t(opensIn > 0 ? 'ticketsOnSaleIn' : 'drawingPlaces'));
+      setText('line-number', opensIn > 0 ? clock(opensIn) : '');
+      setText('line-turn', '');
+      setText('line-note', t('waitingNote', Math.max(1, counts?.line.joined ?? 1)));
+      return { title: t('waitingRoom'), tab: clock(opensIn) };
+    }
+    const ahead = Math.max(0, Math.ceil((wait / 1000) * sale.admitPerSecond));
+    setText('line-label', t('yourPlace'));
+    setText('line-number', number(line.place));
+    setText('line-turn', t('yourTurnIn', Math.min(ahead, line.place - 1), clock(wait)));
+    setText('line-note', t('lineNote'));
+    return { title: t('inLine'), tab: clock(wait) };
+  },
+
+  pick({ soldOut }) {
+    const { sale, counts, tierId, busy } = state;
+    const allowed = sale.maxPerUser - bought();
+    const quantity = Math.max(1, Math.min(state.quantity, allowed));
+    const left = counts?.tiers[tierId]?.available ?? 0;
+    const tier = tierOf(tierId);
+    for (const input of $('pick').elements.tier) input.checked = Number(input.value) === tierId;
+    venue.select(tierId);
+    setText('quantity', number(quantity));
+    $('fewer').disabled = quantity <= 1;
+    $('more').disabled = quantity >= allowed;
+    setText('hold', t('holdTickets', quantity));
+    $('hold').disabled = busy || allowed < 1 || left < quantity;
+    setText(
+      'pick-note',
+      allowed < 1
+        ? t('limitNote', bought())
+        : soldOut
+          ? t('soldOutNote')
+          : left < quantity
+            ? t('comeBackNote')
+            : t('holdNote', money(tier.priceVnd * quantity), sale.holdSeconds),
+    );
+    return { title: t(soldOut ? 'soldOut' : 'pickTickets'), tab: null };
+  },
+
+  hold() {
+    const { sale, hold, busy } = state;
+    const tier = tierOf(hold.tierId);
+    const left = hold.expiresAt - now();
+    if (left <= 0 && !busy) queueMicrotask(() => begin(runOutOfTime));
+    setText('countdown', t('timeToPay', clock(left)));
+    $('countdown-bar').style.width = `${Math.max(0, left / sale.holdSeconds / 10)}%`;
+    $('countdown').classList.toggle('urgent', left < 6_000);
+    setText('pay', t('pay', money(tier.priceVnd * hold.quantity)));
+    $('pay').disabled = $('give-back').disabled = busy;
+    return { title: `${hold.quantity} × ${name(tier.name)}`, tab: clock(left) };
+  },
+
+  paying() {
+    const { quantity, tierId } = state.order ?? state.hold;
+    setText('paying-note', t(state.slow ? 'bankSlow' : 'payingNote'));
+    return { title: `${quantity} × ${name(tierOf(tierId).name)}`, tab: t('paying') };
+  },
+
+  ticket() {
+    const { sale, order } = state;
+    setText('ticket-tier', t('ticketNumbers', name(tierOf(order.tierId).name), order.quantity));
+    setText('ticket-numbers', order.tickets.join(' '));
+    setText('ticket-event', sale.eventAt ? showTime(sale.eventAt) : '');
+    setText('ticket-paid', t('paid', money(order.amountVnd)));
+    $('buy-more').hidden = bought() >= sale.maxPerUser;
+    return { title: sale.name, tab: null };
+  },
+};
+
+/** For screen readers: what has just happened, without reading out every tick. */
+function announce() {
+  const { problem } = state;
+  setText('announcer', `${problem ? t(problem) : ''} ${$('stub-title').textContent}`.trim());
 }
 
-demoAction($('new-sale'), async () => {
-  await api('POST', '/api/demo/sales', { body: { startsInSeconds: 5, holdSeconds: 20 } });
-  await loadSale();
+function drawTiers() {
+  $('tiers').replaceChildren(
+    ...state.sale.tiers.map((tier) =>
+      html(
+        'label',
+        {},
+        html('input', { type: 'radio', name: 'tier', value: tier.id }),
+        html('b', { id: `tier-${tier.id}` }),
+        html('span', { id: `price-${tier.id}` }),
+        html('small', { id: `left-${tier.id}` }),
+      ),
+    ),
+  );
+  state.tierId = state.sale.tiers[0].id;
+}
+
+function translate() {
+  translatePage();
+  $('legend').replaceChildren(
+    ...BUCKETS.map((bucket) =>
+      html(
+        'li',
+        {},
+        html('i', { className: `key ${bucket}` }),
+        `${t(bucket)} `,
+        html('b', { id: `count-${bucket}` }),
+      ),
+    ),
+  );
+  const { sale } = state;
+  if (sale) {
+    setText('sale-name', sale.name);
+    const where = sale.venue && name(sale.venue);
+    const place = [sale.eventAt && showTime(sale.eventAt), where].filter(Boolean);
+    $('sale-place').replaceChildren(...place.map((line) => html('span', {}, line)));
+    for (const tier of sale.tiers) {
+      setText(`tier-${tier.id}`, name(tier.name));
+      setText(`price-${tier.id}`, money(tier.priceVnd));
+    }
+    venue.stage.textContent = t('stage');
+  }
+  backstage.render();
+  render();
+}
+
+const onSubmit = (id, task) =>
+  $(id).addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!state.busy) begin(task);
+  });
+onSubmit('pick', holdTickets);
+onSubmit('checkout', pay);
+$('give-back').addEventListener('click', () => begin(giveBack));
+$('buy-more').addEventListener('click', () => begin(lineUp));
+$('go-to-newer').addEventListener('click', openSale);
+$('tiers').addEventListener('change', (event) => {
+  update({ tierId: Number(event.target.value), quantity: 1, problem: null });
 });
-demoAction($('send-bots'), () =>
-  api('POST', '/api/demo/bots', { body: { count: Number($('bot-count').value) } }),
-);
+$('fewer').addEventListener('click', () => update({ quantity: state.quantity - 1 }));
+$('more').addEventListener('click', () => update({ quantity: state.quantity + 1 }));
+$('language').addEventListener('click', () => {
+  switchLanguage();
+  translate();
+});
 
-sessionStorage.token ??= (await api('POST', '/api/session')).token;
-await loadSale();
-setInterval(tick, 250);
-setInterval(() => refreshAudit().catch(() => {}), 1000);
-setInterval(() => loadSale().catch(() => {}), 3000); // somebody else may start a new sale
+translate();
+setInterval(render, 250);
+await openSale();

@@ -3,57 +3,161 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b2a36" />
+    <meta
+      name="description"
+      content="A demo box office: thousands of simulated buyers want 600 tickets, and none is sold twice."
+    />
     <title>Flash sale box office</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%23182742' d='M1 3h14v3a2 2 0 0 0 0 4v3H1v-3a2 2 0 0 0 0-4z'/></svg>" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='%23d42560' d='M1 3h14v3a2 2 0 0 0 0 4v3H1v-3a2 2 0 0 0 0-4z'/></svg>" />
+    <link rel="stylesheet" href="fonts/be-vietnam-pro/400.css" />
+    <link rel="stylesheet" href="fonts/be-vietnam-pro/600.css" />
+    <link rel="stylesheet" href="fonts/big-shoulders-display/index.css" />
     <link rel="stylesheet" href="style.css" />
-  </head>
-  <body>
-    <header>
-      <div>
-        <h1 id="sale-name">Loading</h1>
-        <p id="sale-status" role="status"></p>
-      </div>
-      <form id="controls" hidden>
-        <button type="button" id="new-sale">Start a new sale</button>
-        <label>
-          Crowd
-          <select id="bot-count">
-            <option value="500">500 buyers</option>
-            <option value="3000" selected>3,000 buyers</option>
-            <option value="10000">10,000 buyers</option>
-          </select>
-        </label>
-        <button type="button" id="send-bots">Send the crowd</button>
-      </form>
-    </header>
-
-    <main>
-      <section aria-label="Tickets">
-        <ul class="legend">
-          <li><i class="cell sold"></i>Sold</li>
-          <li><i class="cell processing"></i>Paying</li>
-          <li><i class="cell held"></i>Held</li>
-          <li><i class="cell"></i>Available</li>
-        </ul>
-        <div id="tiers"></div>
-      </section>
-
-      <aside>
-        <section class="stub" id="purchase" aria-live="polite"></section>
-
-        <section>
-          <h2>Recounted from the database</h2>
-          <dl id="audit"></dl>
-          <p id="verdict"></p>
-        </section>
-
-        <section>
-          <h2>At the gate</h2>
-          <dl id="gate"></dl>
-        </section>
-      </aside>
-    </main>
-
     <script type="module" src="app.js"></script>
+  </head>
+  <!-- Every text is in i18n.js, in both languages; data-t names it. -->
+  <body>
+    <div class="scene">
+      <header class="wrap top">
+        <strong>Flash-sale ticketing</strong>
+        <a href="#backstage" id="to-backstage" data-t="backstage" hidden></a>
+        <button type="button" id="language" data-t="otherLanguage"></button>
+      </header>
+
+      <main class="wrap box-office">
+        <section class="poster" aria-labelledby="sale-name">
+          <div class="billing">
+            <h1 id="sale-name">&nbsp;</h1>
+            <p id="sale-place">&nbsp;</p>
+            <p id="sale-status" class="sign">&nbsp;</p>
+          </div>
+          <!-- For the eye and the mouse; the form next to it offers the same choice. -->
+          <svg id="venue" viewBox="0 0 640 380" aria-hidden="true"></svg>
+          <ul id="legend" class="legend"></ul>
+        </section>
+
+        <div class="counter">
+          <p id="notice" class="notice" hidden></p>
+          <p id="newer" class="notice" hidden>
+            <span data-t="newerSale"></span>
+            <button type="button" id="go-to-newer" data-t="goToNewer"></button>
+          </p>
+
+          <section class="stub" id="stub" aria-labelledby="stub-title">
+            <h2 id="stub-title" tabindex="-1">&nbsp;</h2>
+
+            <div data-step="line" hidden>
+              <p id="line-label"></p>
+              <p class="big" id="line-number"></p>
+              <p id="line-turn"></p>
+              <p class="fine" id="line-note"></p>
+            </div>
+
+            <form data-step="pick" id="pick" hidden>
+              <fieldset>
+                <legend class="sr-only" data-t="whichTickets"></legend>
+                <div id="tiers" class="tiers"></div>
+              </fieldset>
+              <fieldset class="quantity">
+                <legend data-t="howMany"></legend>
+                <button type="button" id="fewer" data-label="fewer">−</button>
+                <output id="quantity">1</output>
+                <button type="button" id="more" data-label="more">+</button>
+              </fieldset>
+              <button type="submit" class="primary" id="hold"></button>
+              <p class="fine" id="pick-note"></p>
+            </form>
+
+            <form data-step="hold" id="checkout" hidden>
+              <p class="big" id="countdown"></p>
+              <div class="bar"><i id="countdown-bar"></i></div>
+              <fieldset class="cards">
+                <legend data-t="testCard"></legend>
+                <label><input type="radio" name="card" value="tok_ok" checked /><span data-t="cardWorks"></span></label>
+                <label><input type="radio" name="card" value="tok_decline" /><span data-t="cardDeclined"></span></label>
+                <label><input type="radio" name="card" value="tok_timeout" /><span data-t="bankTimesOut"></span></label>
+              </fieldset>
+              <button type="submit" class="primary" id="pay"></button>
+              <button type="button" class="plain" id="give-back" data-t="giveBack"></button>
+            </form>
+
+            <div data-step="paying" hidden>
+              <p class="big working" data-t="paying"></p>
+              <p id="paying-note"></p>
+            </div>
+
+            <div data-step="ticket" hidden>
+              <p id="ticket-tier"></p>
+              <p class="big numbers" id="ticket-numbers"></p>
+              <p id="ticket-event"></p>
+              <p id="ticket-paid"></p>
+              <button type="button" id="buy-more" data-t="buyMore"></button>
+            </div>
+          </section>
+
+          <p id="mine" class="mine" hidden></p>
+        </div>
+      </main>
+    </div>
+
+    <section class="wrap backstage" id="backstage" aria-labelledby="backstage-title" hidden>
+      <h2 id="backstage-title" data-t="backstage"></h2>
+      <p class="lead" data-t="backstageLead"></p>
+
+      <div class="desks">
+        <form id="new-sale">
+          <h3 data-t="aSale"></h3>
+          <label class="check">
+            <input type="checkbox" id="waiting-room" checked />
+            <span data-t="withWaitingRoom"></span>
+          </label>
+          <button type="submit" class="primary" data-t="startSale"></button>
+        </form>
+
+        <form id="new-crowd">
+          <h3><label for="crowd-size" data-t="aCrowd"></label></h3>
+          <select id="crowd-size"></select>
+          <button type="submit" class="primary" data-t="sendCrowd"></button>
+          <p class="fine" id="crowd-progress"></p>
+        </form>
+
+        <div class="failures">
+          <h3 data-t="breakSomething"></h3>
+          <button type="button" value="kill-worker">
+            <b data-t="killWorker"></b><span data-t="killWorkerNote"></span>
+          </button>
+          <button type="button" value="wipe-redis">
+            <b data-t="wipeRedis"></b><span data-t="wipeRedisNote"></span>
+          </button>
+          <button type="button" value="bank-outage">
+            <b data-t="closeBank"></b><span data-t="closeBankNote"></span>
+          </button>
+        </div>
+      </div>
+      <p id="backstage-error" class="notice" role="alert" hidden></p>
+
+      <div class="insight">
+        <div>
+          <h3 data-t="chartTitle"></h3>
+          <div id="chart"></div>
+          <ol id="log" class="log"></ol>
+        </div>
+        <div>
+          <h3 data-t="recountTitle"></h3>
+          <ul id="recount" class="recount"></ul>
+          <h3 data-t="gateTitle"></h3>
+          <dl id="gate"></dl>
+        </div>
+      </div>
+    </section>
+
+    <footer class="wrap">
+      <p data-t="footer"></p>
+      <a href="https://github.com/duongtranquockhanhwork/flash-sale-ticketing" data-t="sourceCode"></a>
+    </footer>
+
+    <p id="announcer" class="sr-only" role="status"></p>
+    <noscript><p class="wrap">This page needs JavaScript.</p></noscript>
   </body>
 </html>
