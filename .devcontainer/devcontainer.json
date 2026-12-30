@@ -1,0 +1,10 @@
+// Runs the whole demo in the browser: Code > Codespaces > Create codespace on main.
+{
+  "name": "Flash-sale ticketing",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:5-22-bookworm",
+  "features": { "ghcr.io/devcontainers/features/docker-in-docker:4": {} },
+  "postCreateCommand": "npm ci",
+  "postStartCommand": "docker compose up -d --build --wait",
+  "forwardPorts": [3000],
+  "portsAttributes": { "3000": { "label": "Box office", "onAutoForward": "openBrowser" } }
+}

@@ -23,8 +23,8 @@ jobs:
       - run: npm run infra
       - run: npm test
 
-  load:
-    name: Sale against the full stack
+  stack:
+    name: Sale and browser tests against the full stack
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -34,8 +34,25 @@ jobs:
           cache: npm
       - run: npm ci
       - run: docker compose up -d --build --wait
-      - run: curl --fail --silent --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/readyz
       # Fails if a single ticket is oversold or a card is charged twice.
       - run: npm run loadtest -- --buyers 5000 --concurrency 100
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      # Pictures of a sale while things are being broken, and traces of failed tests.
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-tests
+          path: test-results
       - if: failure()
         run: docker compose logs
+
+  codespace:
+    name: Dev container
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: npx --yes @devcontainers/cli@0 up --workspace-folder .
+      - run: >
+          npx --yes @devcontainers/cli@0 exec --workspace-folder .
+          curl --fail --silent --show-error http://localhost:3000/readyz

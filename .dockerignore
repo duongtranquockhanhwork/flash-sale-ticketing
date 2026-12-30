@@ -4,3 +4,5 @@ dist
 test
 docs
 scripts
+e2e
+test-results
