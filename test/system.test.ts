@@ -9,6 +9,7 @@ import { connect, counts, expectConsistent, newSale, times, waitFor } from './he
 /** Real processes: two API instances and two workers, talked to over HTTP. */
 const c = connect();
 const PORTS = [3901, 3902];
+const DEMO_PORT = 3903;
 const processes: ChildProcess[] = [];
 
 function start(entry: string, env: Record<string, string> = {}): ChildProcess {
@@ -23,6 +24,7 @@ function start(entry: string, env: Record<string, string> = {}): ChildProcess {
       RECONCILE_INTERVAL_MS: '500',
       RECONCILE_GRACE_MS: '3000',
       GATEWAY_LATENCY_MS: '50',
+      SESSION_BURST: '100000', // all buyers of these tests share one address
       ...env,
     },
     // Deliberate failures are logged by the workers; set DEBUG_TEST to see them.
@@ -34,9 +36,10 @@ function start(entry: string, env: Record<string, string> = {}): ChildProcess {
 
 beforeAll(async () => {
   for (const port of PORTS) start('src/api.ts', { PORT: String(port) });
+  start('src/api.ts', { PORT: String(DEMO_PORT), DEMO_MODE: 'true' });
   await waitFor(async () => {
     const ready = await Promise.all(
-      PORTS.map((p) =>
+      [...PORTS, DEMO_PORT].map((p) =>
         fetch(`http://127.0.0.1:${p}/readyz`).then(
           (r) => r.ok,
           () => false,
@@ -55,9 +58,9 @@ afterAll(async () => {
 async function call(
   method: string,
   path: string,
-  options: { token?: string; key?: string; body?: unknown } = {},
+  options: { token?: string; key?: string; body?: unknown; port?: number } = {},
 ) {
-  const port = PORTS[Math.floor(Math.random() * PORTS.length)];
+  const port = options.port ?? PORTS[Math.floor(Math.random() * PORTS.length)];
   const res = await fetch(`http://127.0.0.1:${port}${path}`, {
     method,
     headers: {
@@ -73,6 +76,29 @@ async function call(
 
 async function newBuyer(): Promise<string> {
   return (await call('POST', '/api/session')).body.token;
+}
+
+/** Collects the server-sent events of a sale, the newest of each kind. */
+async function watch(saleId: number, port = PORTS[0]) {
+  const connection = new AbortController();
+  const res = await fetch(`http://127.0.0.1:${port}/api/sales/${saleId}/live`, {
+    signal: connection.signal,
+  });
+  // biome-ignore lint/suspicious/noExplicitAny: whatever JSON the server sends
+  const events: Record<string, any> = {};
+  const read = async () => {
+    let text = '';
+    for await (const chunk of res.body?.pipeThrough(new TextDecoderStream()) ?? []) {
+      const messages = (text + chunk).split('\n\n');
+      text = messages.pop() ?? '';
+      for (const message of messages) {
+        const [, event, data] = message.match(/^event: (.+)\ndata: (.+)$/) ?? [];
+        if (event && data) events[event] = JSON.parse(data);
+      }
+    }
+  };
+  read().catch(() => {}); // closed by the test
+  return { events, close: () => connection.abort() };
 }
 
 describe('HTTP API', () => {
@@ -132,6 +158,124 @@ describe('HTTP API', () => {
       expect(await response).toMatchObject({ status, body: { error } });
     }
   });
+});
+
+describe('coming back', () => {
+  it('finds the open hold of a buyer, and later the order', async () => {
+    const { saleId, tierId } = await newSale(c, 5);
+    const token = await newBuyer();
+    const mine = async () => (await call('GET', `/api/sales/${saleId}/mine`, { token })).body;
+    expect(await mine()).toEqual({ hold: null, orders: [] });
+
+    const body = { tierId, quantity: 2 };
+    const hold = (await call('POST', `/api/sales/${saleId}/holds`, { token, body })).body;
+    expect(await mine()).toEqual({ hold, orders: [] });
+
+    const order = { saleId, holdId: hold.holdId, paymentToken: 'tok_ok' };
+    await call('POST', '/api/orders', { token, key: randomUUID(), body: order });
+    expect(await mine()).toMatchObject({
+      hold: null,
+      orders: [{ status: 'pending', quantity: 2 }],
+    });
+  });
+});
+
+describe('waiting room', () => {
+  it('lets nobody buy before their turn, whichever API they ask', async () => {
+    const opensAt = new Date(Date.now() + 1000);
+    const { saleId, tierId } = await newSale(c, 50, { opensAt, admitPerSecond: 4 });
+    const line = (token: string) => call('POST', `/api/sales/${saleId}/line`, { token });
+    const hold = (token: string) =>
+      call('POST', `/api/sales/${saleId}/holds`, { token, body: { tierId, quantity: 1 } });
+
+    const buyers = await Promise.all(times(6, newBuyer));
+    for (const token of buyers) expect((await line(token)).body.place).toBeNull();
+    await sleep(opensAt.getTime() - Date.now() + 50);
+
+    const latecomer = await newBuyer();
+    expect((await hold(latecomer)).body.error).toBe('NOT_IN_LINE');
+    expect((await line(latecomer)).body.place).toBe(7);
+    const places = await Promise.all(buyers.map(async (t) => (await line(t)).body.place));
+    expect(places.toSorted()).toEqual([1, 2, 3, 4, 5, 6]);
+
+    const last = buyers[places.indexOf(6)] as string;
+    expect((await hold(last)).body.error).toBe('NOT_YOUR_TURN');
+    await sleep((await line(last)).body.turnAt - Date.now() + 20);
+    expect((await hold(last)).status).toBe(201);
+  });
+});
+
+describe('rate limit', () => {
+  it('slows down one buyer and nobody else', async () => {
+    const { saleId } = await newSale(c, 5);
+    const path = `/api/sales/${saleId}/mine`;
+    const token = await newBuyer();
+    const answers = await Promise.all(times(60, () => call('GET', path, { token })));
+    const refused = answers.filter((answer) => answer.status === 429);
+    expect(refused.length).toBeGreaterThanOrEqual(30);
+    expect(refused[0]?.body).toMatchObject({ error: 'TOO_MANY_REQUESTS' });
+    expect(refused[0]?.body.retryAfterMs).toBeGreaterThan(0);
+    expect(Number(refused[0]?.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+    expect((await call('GET', path, { token: await newBuyer() })).status).toBe(200);
+  });
+});
+
+describe('live feed', () => {
+  it('sends the counters, and tells when a newer sale has started', async () => {
+    const { saleId, tierId } = await newSale(c, 5);
+    expect((await call('GET', '/api/sales/999999/live')).status).toBe(404);
+
+    const { events, close } = await watch(saleId);
+    await waitFor(async () => events.counts?.tiers[tierId].available === 5);
+    const body = { tierId, quantity: 2 };
+    await call('POST', `/api/sales/${saleId}/holds`, { token: await newBuyer(), body });
+    await waitFor(async () => events.counts.tiers[tierId].held === 2);
+    const newer = await newSale(c, 5);
+    await waitFor(async () => events.current === newer.saleId);
+    expect(events.backstage).toBeUndefined(); // for the demo only
+    close();
+  });
+});
+
+describe('the demo', () => {
+  it('sells every ticket once while a worker dies, Redis is wiped and the bank is down', async () => {
+    const demo = (path: string, body: object) =>
+      call('POST', `/api/demo/${path}`, { body, port: DEMO_PORT });
+    const env = { DEMO_MODE: 'true' };
+    const workers = times(2, () => start('src/worker.ts', env));
+
+    const sale = { startsInSeconds: 1, holdSeconds: 8, admitPerSecond: 150 };
+    const { saleId } = (await demo('sales', sale)).body;
+    expect((await demo('crowd', { count: 1200 })).status).toBe(202);
+    const { events, close } = await watch(saleId, DEMO_PORT);
+    const paid = () => events.audit?.orders.paid ?? 0;
+
+    await waitFor(async () => paid() > 20);
+    await demo('failures', { kind: 'kill-worker' });
+    await waitFor(async () => workers.some((worker) => worker.signalCode === 'SIGKILL'));
+    start('src/worker.ts', env);
+    await waitFor(async () => paid() > 60);
+    await demo('failures', { kind: 'wipe-redis' });
+    await waitFor(async () => events.counts.epoch > 1);
+    await demo('failures', { kind: 'bank-outage' });
+
+    await waitFor(async () => {
+      const { audit, counts, backstage } = events;
+      const open = Object.values<{ held: number; processing: number }>(counts.tiers);
+      return (
+        backstage.crowd.gone === 1200 &&
+        audit.orders.pending === 0 &&
+        open.every((tier) => tier.held + tier.processing === 0)
+      );
+    }, 90_000);
+    const seen = events.backstage.log.map((entry: { event: string }) => entry.event);
+    expect(seen).toEqual(
+      expect.arrayContaining(['redis-wiped', 'counters-rebuilt', 'bank-down', 'bank-up']),
+    );
+    close();
+    const { tiers } = await expectConsistent(c, saleId);
+    expect(tiers.reduce((sum, tier) => sum + tier.tickets, 0)).toBeGreaterThan(400);
+  }, 120_000);
 });
 
 describe('a full sale', () => {

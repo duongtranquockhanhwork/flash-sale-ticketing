@@ -2,7 +2,7 @@
 -- calls (job retries, the reconciler, two workers) harmless: the second one
 -- finds nothing to do.
 --
--- KEYS: meta, stock, holds, expiring, claimed, userqty, userhold, stats
+-- KEYS: meta, stock, holds, expiring, claimed, userqty, userhold, stats, line
 -- ARGV: holdId, expected state, outcome, [userId that must own the hold]
 --   outcome 'sold'     the tickets were issued
 --   outcome 'released' put the tickets back on sale

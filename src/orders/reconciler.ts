@@ -24,6 +24,7 @@ export async function reconcile(
     [graceMs],
   );
   for (const { id } of pending.rows) {
+    if (await queue.has(id)) continue;
     await queue.enqueue(id);
     result.requeued++;
   }

@@ -1,13 +1,14 @@
 -- Build a sale's counters from PostgreSQL state. Runs when a sale is created and
--- again if Redis loses its data. Only the first caller wins.
+-- again if Redis lost data. If several workers do it at once, the newest epoch
+-- wins, because PostgreSQL refuses orders from any older one.
 --
--- KEYS: meta, stock, holds, expiring, claimed, userqty, userhold, stats
--- ARGV: JSON { opensAt, holdMs, maxPerUser, tiers[], owned[], pending[] }
--- Returns: 1 if loaded, 0 if the sale was already loaded
+-- KEYS: meta, stock, holds, expiring, claimed, userqty, userhold, stats, line
+-- ARGV: JSON { epoch, opensAt, holdMs, maxPerUser, admitPerSecond, tiers[], owned[], pending[] }
+-- Returns: 1 if loaded, 0 if a newer epoch was already there
 local meta, stock, holds, claimed, userqty = KEYS[1], KEYS[2], KEYS[3], KEYS[5], KEYS[6]
-if redis.call('EXISTS', meta) == 1 then return 0 end
-
 local sale = cjson.decode(ARGV[1])
+if tonumber(redis.call('HGET', meta, 'epoch') or '-1') >= sale.epoch then return 0 end
+
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
@@ -31,5 +32,11 @@ for _, order in ipairs(sale.pending) do
   }))
   redis.call('ZADD', claimed, now, order.holdId)
 end
-redis.call('HSET', meta, 'opensAt', sale.opensAt, 'holdMs', sale.holdMs, 'maxPerUser', sale.maxPerUser)
+redis.call('HSET', meta,
+  'epoch', sale.epoch, 'opensAt', sale.opensAt, 'holdMs', sale.holdMs,
+  'maxPerUser', sale.maxPerUser, 'admitPerSecond', sale.admitPerSecond,
+  -- When the first in line gets in. A lost line starts again from now.
+  'lineFrom', math.max(sale.opensAt, now),
+  -- Changes when Redis restarts or fails over, see Inventory.isLoaded().
+  'runId', string.match(redis.call('INFO', 'server'), 'run_id:(%w+)'))
 return 1

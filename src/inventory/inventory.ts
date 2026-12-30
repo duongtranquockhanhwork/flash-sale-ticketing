@@ -2,6 +2,7 @@ import type { Redis } from 'ioredis';
 import { LuaScript } from '../redis.ts';
 
 const scripts = {
+  line: new LuaScript('line'),
   hold: new LuaScript('hold'),
   claim: new LuaScript('claim'),
   settle: new LuaScript('settle'),
@@ -9,13 +10,34 @@ const scripts = {
   load: new LuaScript('load'),
 };
 
+export type LineResult =
+  { code: 'OK'; place: number | null; turnAt: number } | { code: 'NOT_LOADED' | 'NO_LINE' };
+
 export type HoldResult =
   | { code: 'OK'; holdId: string; expiresAt: number }
   | { code: 'HOLD_EXISTS'; holdId: string; expiresAt: number }
-  | { code: 'NOT_LOADED' | 'NOT_OPEN' | 'LIMIT_EXCEEDED' | 'UNKNOWN_TIER' | 'SOLD_OUT' };
+  | {
+      code:
+        | 'NOT_LOADED'
+        | 'NOT_OPEN'
+        | 'NOT_IN_LINE'
+        | 'NOT_YOUR_TURN'
+        | 'LIMIT_EXCEEDED'
+        | 'UNKNOWN_TIER'
+        | 'SOLD_OUT';
+    };
 
 export type ClaimResult =
-  { code: 'OK'; tierId: number; quantity: number } | { code: 'NOT_FOUND' | 'EXPIRED' };
+  | { code: 'OK'; tierId: number; quantity: number; epoch: number }
+  | { code: 'NOT_FOUND' | 'EXPIRED' };
+
+/** A hold the buyer can still pay for. */
+export interface OpenHold {
+  holdId: string;
+  tierId: number;
+  quantity: number;
+  expiresAt: number;
+}
 
 export type Outcome = 'sold' | 'released' | 'dropped';
 
@@ -27,9 +49,12 @@ export interface StoredHold {
 }
 
 export interface SaleState {
+  epoch: number;
   opensAt: number;
   holdMs: number;
   maxPerUser: number;
+  /** 0 means there is no waiting room. */
+  admitPerSecond: number;
   tiers: { id: string; available: number; processing: number; sold: number }[];
   owned: { userId: string; quantity: number }[];
   pending: { holdId: string; userId: string; tierId: string; quantity: number }[];
@@ -43,7 +68,11 @@ export interface TierCounts {
 }
 
 export interface Snapshot {
+  /** Changes when the counters were rebuilt, and open holds and the line with them. */
+  epoch: number;
   tiers: Record<number, TierCounts>;
+  /** Everybody who ever joined, and when the first of them gets in. */
+  line: { joined: number; from: number };
   stats: { held: number; soldOut: number; limited: number; expired: number };
 }
 
@@ -60,6 +89,18 @@ export class Inventory {
 
   constructor(redis: Redis) {
     this.#redis = redis;
+  }
+
+  /**
+   * Joins the waiting room, or looks up the place of somebody who already has one.
+   * Places are drawn when the sale opens; until then `place` is null.
+   */
+  async joinLine(saleId: number, userId: string): Promise<LineResult> {
+    const [code, place, turnAt] = (await scripts.line.run(this.#redis, keys(saleId), [
+      userId,
+      Math.random(),
+    ])) as [LineResult['code'], number, number];
+    return code === 'OK' ? { code, place: place || null, turnAt } : { code };
   }
 
   async hold(
@@ -83,12 +124,21 @@ export class Inventory {
     }
   }
 
+  /** Lets a reloaded page pick up where the buyer left off. */
+  async openHold(saleId: number, userId: string): Promise<OpenHold | null> {
+    const holdId = await this.#redis.hget(key(saleId, 'userhold'), userId);
+    const raw = holdId && (await this.#redis.hget(key(saleId, 'holds'), holdId));
+    if (!raw) return null;
+    const { tierId, quantity, expiresAt } = JSON.parse(raw);
+    return { holdId, tierId: Number(tierId), quantity, expiresAt };
+  }
+
   async claim(saleId: number, holdId: string, userId: string): Promise<ClaimResult> {
-    const [code, tierId, quantity] = (await scripts.claim.run(this.#redis, keys(saleId), [
+    const [code, tierId, quantity, epoch] = (await scripts.claim.run(this.#redis, keys(saleId), [
       holdId,
       userId,
-    ])) as [ClaimResult['code'], string, number];
-    return code === 'OK' ? { code, tierId: Number(tierId), quantity } : { code };
+    ])) as [ClaimResult['code'], string, number, number];
+    return code === 'OK' ? { code, tierId: Number(tierId), quantity, epoch } : { code };
   }
 
   /** The buyer gives up a hold that has not reached checkout. */
@@ -112,8 +162,16 @@ export class Inventory {
     }
   }
 
+  /**
+   * False if the counters are missing, and also if Redis restarted or failed over
+   * since they were built: it may have come back without its last writes.
+   */
   async isLoaded(saleId: number): Promise<boolean> {
-    return (await this.#redis.exists(key(saleId, 'meta'))) === 1;
+    const [builtOn, server] = await Promise.all([
+      this.#redis.hget(key(saleId, 'meta'), 'runId'),
+      this.#redis.info('server'),
+    ]);
+    return builtOn !== null && server.includes(`run_id:${builtOn}`);
   }
 
   async load(saleId: number, state: SaleState): Promise<boolean> {
@@ -146,10 +204,14 @@ export class Inventory {
       .multi()
       .hgetall(key(saleId, 'stock'))
       .hgetall(key(saleId, 'stats'))
+      .hmget(key(saleId, 'meta'), 'epoch', 'lineFrom')
+      .zcard(key(saleId, 'line'))
       .exec();
     const stock = (results?.[0]?.[1] ?? {}) as Record<string, string>;
     const stats = (results?.[1]?.[1] ?? {}) as Record<string, string>;
-    if (Object.keys(stock).length === 0) return null;
+    const [epoch, lineFrom] = (results?.[2]?.[1] ?? []) as (string | null)[];
+    const joined = (results?.[3]?.[1] ?? 0) as number;
+    if (!epoch) return null;
 
     const tiers: Snapshot['tiers'] = {};
     for (const [field, value] of Object.entries(stock)) {
@@ -158,7 +220,9 @@ export class Inventory {
       (tiers[Number(tierId)] as TierCounts)[bucket] = Number(value);
     }
     return {
+      epoch: Number(epoch),
       tiers,
+      line: { joined, from: Number(lineFrom) },
       stats: {
         held: Number(stats.held ?? 0),
         soldOut: Number(stats.soldOut ?? 0),
@@ -175,7 +239,15 @@ function key(saleId: number, name: string): string {
 }
 
 export function keys(saleId: number): string[] {
-  return ['meta', 'stock', 'holds', 'expiring', 'claimed', 'userqty', 'userhold', 'stats'].map(
-    (name) => key(saleId, name),
-  );
+  return [
+    'meta',
+    'stock',
+    'holds',
+    'expiring',
+    'claimed',
+    'userqty',
+    'userhold',
+    'stats',
+    'line',
+  ].map((name) => key(saleId, name));
 }

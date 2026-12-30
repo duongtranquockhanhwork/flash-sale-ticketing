@@ -5,6 +5,8 @@ const QUEUE = 'orders';
 
 export interface OrderQueue {
   enqueue(orderId: string): Promise<void>;
+  /** Whether the order is already waiting, running or about to be retried. */
+  has(orderId: string): Promise<boolean>;
 }
 
 export class BullOrderQueue implements OrderQueue {
@@ -30,6 +32,10 @@ export class BullOrderQueue implements OrderQueue {
         removeOnFail: true,
       },
     );
+  }
+
+  async has(orderId: string): Promise<boolean> {
+    return (await this.#queue.getJobState(orderId)) !== 'unknown';
   }
 
   close(): Promise<void> {

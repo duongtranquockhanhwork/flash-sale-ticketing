@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+const flag = z.enum(['true', 'false']).transform((v) => v === 'true');
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().default(3000),
@@ -7,13 +9,18 @@ const schema = z.object({
   REDIS_URL: z.string().default('redis://localhost:6380'),
   /** Signs the anonymous buyer tokens. Must be the same on every API instance. */
   SESSION_SECRET: z.string().min(8).default('dev-only-not-a-secret'),
-  /** Enables the endpoints that start sales and launch simulated buyers. */
-  DEMO_MODE: z
-    .enum(['true', 'false'])
-    .default('true')
-    .transform((v) => v === 'true'),
+  /** Lets anybody start sales, send simulated buyers and break things. Off in production. */
+  DEMO_MODE: flag.optional(),
+  /** Set behind a load balancer, or every buyer seems to have the same address. */
+  TRUST_PROXY: flag.default(false),
   PG_POOL_SIZE: z.coerce.number().int().default(10),
   WORKER_CONCURRENCY: z.coerce.number().int().default(20),
+  /** Requests one buyer may send at once, and per second after that. */
+  BUYER_BURST: z.coerce.number().int().min(1).default(20),
+  BUYER_PER_SECOND: z.coerce.number().positive().default(10),
+  /** The same for new buyer tokens from one address. */
+  SESSION_BURST: z.coerce.number().int().min(1).default(60),
+  SESSION_PER_SECOND: z.coerce.number().positive().default(5),
   /** How long the simulated payment provider takes to answer. */
   GATEWAY_LATENCY_MS: z.coerce.number().int().default(150),
   /** How long BullMQ waits before giving a dead worker's job to another one. */
@@ -24,12 +31,13 @@ const schema = z.object({
   RECONCILE_GRACE_MS: z.coerce.number().int().default(10_000),
 });
 
-export type Config = z.infer<typeof schema>;
+export type Config = ReturnType<typeof loadConfig>;
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const config = schema.parse(env);
-  if (config.NODE_ENV === 'production' && !env.SESSION_SECRET) {
+  const production = config.NODE_ENV === 'production';
+  if (production && !env.SESSION_SECRET) {
     throw new Error('SESSION_SECRET is required in production');
   }
-  return config;
+  return { ...config, DEMO_MODE: config.DEMO_MODE ?? !production };
 }

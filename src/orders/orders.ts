@@ -27,6 +27,9 @@ export interface Order {
 
 type OrderRow = Order & { userId: string; paymentToken: string };
 
+/** Why PostgreSQL did not take an order, see placeOrder(). */
+type Refusal = 'exists' | 'outdated' | 'sold-out';
+
 const COLUMNS = `
   id, sale_id AS "saleId", tier_id AS "tierId", hold_id AS "holdId", user_id AS "userId",
   quantity, amount_vnd AS "amountVnd", payment_token AS "paymentToken", status,
@@ -59,13 +62,21 @@ export async function placeOrder(
     throw new AppError(404, 'HOLD_NOT_FOUND', 'No such hold for this buyer');
   }
 
-  const order = await transaction(db, async (tx): Promise<Order | 'exists' | 'sold-out'> => {
+  const order = await transaction(db, async (tx): Promise<Order | Refusal> => {
+    // Orders share this lock with each other, but not with loadSale(): once the
+    // counters are being rebuilt, only holds the new ones know about may pass.
+    const tier = await tx.query<{ price: number }>(
+      `SELECT t.price_vnd AS price FROM tiers t JOIN sales s ON s.id = t.sale_id
+       WHERE t.id = $1 AND s.id = $2 AND s.epoch = $3 FOR SHARE OF s`,
+      [claim.tierId, request.saleId, claim.epoch],
+    );
+    if (!tier.rows[0]) return 'outdated';
+
     // Waits for a concurrent insert of the same key or hold, then yields no row.
     const inserted = await tx.query<OrderRow>(
       `INSERT INTO orders (id, sale_id, tier_id, user_id, hold_id, idempotency_key,
                            payment_token, quantity, amount_vnd, status)
-       SELECT $1, $2, t.id, $4, $5, $6, $7, $8, t.price_vnd * $8::int, 'pending'
-       FROM tiers t WHERE t.id = $3
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending')
        ON CONFLICT DO NOTHING
        RETURNING ${COLUMNS}`,
       [
@@ -77,6 +88,7 @@ export async function placeOrder(
         request.idempotencyKey,
         request.paymentToken,
         claim.quantity,
+        tier.rows[0].price * claim.quantity,
       ],
     );
     const row = inserted.rows[0];
@@ -95,10 +107,12 @@ export async function placeOrder(
     return toOrder(row);
   });
 
-  if (order === 'exists') {
+  if (order === 'exists' || order === 'outdated') {
     const winner = await findReplay(db, request);
     if (winner) return { order: winner, replayed: true };
-    throw new AppError(409, 'HOLD_ALREADY_USED', 'This hold already belongs to another order');
+    throw order === 'exists'
+      ? new AppError(409, 'HOLD_ALREADY_USED', 'This hold already belongs to another order')
+      : new AppError(409, 'HOLD_LOST', 'This hold was lost in a restart, nothing was charged');
   }
 
   if (order === 'sold-out') {
@@ -140,6 +154,16 @@ export async function getOrder(db: Db, orderId: string, userId: string): Promise
     [orderId, userId],
   );
   return rows[0] ? toOrder(rows[0]) : null;
+}
+
+/** Everything a buyer ordered in a sale, oldest first. */
+export async function getOrders(db: Db, saleId: number, userId: string): Promise<Order[]> {
+  const { rows } = await db.query<OrderRow>(
+    `SELECT ${COLUMNS} FROM orders
+     WHERE sale_id = $1 AND user_id = $2 AND status <> 'abandoned' ORDER BY created_at`,
+    [saleId, userId],
+  );
+  return rows.map(toOrder);
 }
 
 function toOrder({ userId: _u, paymentToken: _p, ...order }: OrderRow): Order {

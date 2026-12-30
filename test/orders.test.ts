@@ -192,6 +192,7 @@ describe('crash recovery', () => {
       enqueue: async () => {
         throw new Error('redis is gone');
       },
+      has: async () => false,
     };
     const { order } = await placeOrder({ db, inventory, queue: broken }, request);
     const d = deps();
@@ -227,8 +228,8 @@ describe('when Redis is wrong', () => {
 
     await redis.del(...keys(saleId));
     expect((await inventory.hold(saleId, holdRequest(tierId))).code).toBe('NOT_LOADED');
-    const loads = await Promise.all(times(5, () => loadSale(db, inventory, saleId)));
-    expect(loads.filter(Boolean)).toHaveLength(1);
+    // Several workers may notice at once. The newest rebuild wins.
+    await Promise.all(times(5, () => loadSale(db, inventory, saleId)));
     expect(await counts(c, saleId, tierId)).toEqual({
       available: 5,
       held: 0,
@@ -240,6 +241,106 @@ describe('when Redis is wrong', () => {
     // The order in flight still ends normally and returns its tickets.
     await processOrder(d, pending.order.id);
     expect((await counts(c, saleId, tierId))?.available).toBe(7);
+
+    // And the sale goes on.
+    const next = await placeOrder(d, await checkout(saleId, tierId, { quantity: 4 }));
+    await processOrder(d, next.order.id);
+    await expectConsistent(c, saleId);
+  });
+
+  it('refuses a checkout that was overtaken by a rebuild', async () => {
+    const { saleId, tierId } = await newSale(c, 10);
+    const request = await checkout(saleId, tierId, { quantity: 2 });
+    // Redis loses everything after the hold was claimed and before the order is saved,
+    // so the rebuilt counters cannot know about this checkout.
+    const unlucky = Object.create(inventory, {
+      claim: {
+        value: async (...args: Parameters<typeof inventory.claim>) => {
+          const claim = await inventory.claim(...args);
+          await redis.del(...keys(saleId));
+          await loadSale(db, inventory, saleId);
+          return claim;
+        },
+      },
+    });
+    await expect(placeOrder({ ...deps(), inventory: unlucky }, request)).rejects.toMatchObject({
+      code: 'HOLD_LOST',
+    });
+    expect((await counts(c, saleId, tierId))?.available).toBe(10);
+    await expectConsistent(c, saleId);
+  });
+
+  it('stays in step with PostgreSQL when it is wiped again and again during a rush', async () => {
+    const { saleId, tierId } = await newSale(c, 300);
+    const d = deps();
+    // A little time between claiming a hold and saving the order, for a wipe to land in.
+    const slow = Object.create(inventory, {
+      claim: {
+        value: async (...args: Parameters<typeof inventory.claim>) => {
+          const claim = await inventory.claim(...args);
+          await sleep(Math.random() * 30);
+          return claim;
+        },
+      },
+    });
+    let rushing = true;
+    let wipes = 0;
+    const sabotage = (async () => {
+      while (rushing) {
+        await sleep(40);
+        await redis.del(...keys(saleId));
+        wipes++;
+        await Promise.all(times(2, () => loadSale(db, inventory, saleId)));
+      }
+    })();
+    const outcomes = await Promise.all(
+      times(400, async (i) => {
+        await sleep(i);
+        const hold = holdRequest(tierId, 1 + (i % 3));
+        if ((await inventory.hold(saleId, hold)).code !== 'OK') return 'no hold';
+        const { holdId, userId } = hold;
+        const paymentToken = i % 4 === 0 ? 'tok_decline' : 'tok_ok';
+        const request = { saleId, holdId, userId, idempotencyKey: randomUUID(), paymentToken };
+        try {
+          const { order } = await placeOrder({ ...d, inventory: slow }, request);
+          await processOrder(d, order.id);
+          return 'ordered';
+        } catch (err) {
+          return (err as { code: string }).code;
+        }
+      }),
+    );
+    rushing = false;
+    await sabotage;
+    const seen = countBy(outcomes, String);
+    expect(wipes).toBeGreaterThan(3);
+    expect(seen.ordered).toBeGreaterThan(0);
+    expect(seen.HOLD_LOST).toBeGreaterThan(0); // the race this test is about did happen
+
+    // Payments that settled during a rebuild are the reconciler's job.
+    await reconcile(d, [saleId], 0);
+    await expectConsistent(c, saleId);
+    expect(await counts(c, saleId, tierId)).toMatchObject({ held: 0, processing: 0 });
+  });
+
+  it('is not trusted after a restart, even if the counters are still there', async () => {
+    const { saleId, tierId } = await newSale(c, 10);
+    expect(await inventory.isLoaded(saleId)).toBe(true);
+    // Redis comes back from an old copy: a sold ticket looks available again.
+    const d = deps();
+    const { order } = await placeOrder(d, await checkout(saleId, tierId));
+    await processOrder(d, order.id);
+    await redis
+      .multi()
+      .hset(keys(saleId)[0] as string, 'runId', 'the process before the restart')
+      .hset(keys(saleId)[1] as string, `${tierId}:available`, 10, `${tierId}:sold`, 0)
+      .exec();
+    expect(await inventory.isLoaded(saleId)).toBe(false);
+
+    const stale = await checkout(saleId, tierId);
+    expect(await loadSale(db, inventory, saleId)).toBe(true);
+    expect(await inventory.isLoaded(saleId)).toBe(true);
+    await expect(placeOrder(d, stale)).rejects.toMatchObject({ code: 'HOLD_NOT_FOUND' });
     await expectConsistent(c, saleId);
   });
 

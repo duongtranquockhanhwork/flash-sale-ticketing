@@ -15,7 +15,7 @@ const queue = new BullOrderQueue(redis);
 
 await migrate(db);
 if (config.DEMO_MODE && !(await getSale(db, 'current'))) {
-  await createDemoSale({ db, inventory }, 0, 60);
+  await createDemoSale({ db, inventory }, { startsInSeconds: 0, holdSeconds: 60 });
 }
 
 const app = await buildServer({ config, db, redis, inventory, queue });

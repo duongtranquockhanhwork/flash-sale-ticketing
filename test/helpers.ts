@@ -51,6 +51,10 @@ export class ManualQueue implements OrderQueue {
   async enqueue(orderId: string) {
     this.orderIds.add(orderId);
   }
+
+  async has(orderId: string) {
+    return this.orderIds.has(orderId);
+  }
 }
 
 export function holdRequest(tierId: number, quantity = 1, userId: string = randomUUID()) {

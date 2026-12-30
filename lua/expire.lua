@@ -1,7 +1,7 @@
 -- Put the tickets of abandoned holds back on sale. Safe to run from any number
 -- of workers at once: a hold is removed in the same atomic step that returns it.
 --
--- KEYS: meta, stock, holds, expiring, claimed, userqty, userhold, stats
+-- KEYS: meta, stock, holds, expiring, claimed, userqty, userhold, stats, line
 -- ARGV: max holds to process in this call (keeps the script short)
 -- Returns: number of holds expired
 local stock, holds, expiring, userqty, userhold, stats =
