@@ -86,6 +86,8 @@ async function watch(saleId: number, port = PORTS[0]) {
   });
   // biome-ignore lint/suspicious/noExplicitAny: whatever JSON the server sends
   const events: Record<string, any> = {};
+  /** What happened backstage since then; the server only repeats the latest entries. */
+  const log = new Set<string>();
   const read = async () => {
     let text = '';
     for await (const chunk of res.body?.pipeThrough(new TextDecoderStream()) ?? []) {
@@ -94,11 +96,12 @@ async function watch(saleId: number, port = PORTS[0]) {
       for (const message of messages) {
         const [, event, data] = message.match(/^event: (.+)\ndata: (.+)$/) ?? [];
         if (event && data) events[event] = JSON.parse(data);
+        if (event === 'backstage') for (const entry of events.backstage.log) log.add(entry.event);
       }
     }
   };
   read().catch(() => {}); // closed by the test
-  return { events, close: () => connection.abort() };
+  return { events, log, close: () => connection.abort() };
 }
 
 describe('HTTP API', () => {
@@ -247,7 +250,7 @@ describe('the demo', () => {
     const sale = { startsInSeconds: 1, holdSeconds: 8, admitPerSecond: 150 };
     const { saleId } = (await demo('sales', sale)).body;
     expect((await demo('crowd', { count: 1200 })).status).toBe(202);
-    const { events, close } = await watch(saleId, DEMO_PORT);
+    const { events, log, close } = await watch(saleId, DEMO_PORT);
     const paid = () => events.audit?.orders.paid ?? 0;
 
     await waitFor(async () => paid() > 20);
@@ -268,8 +271,7 @@ describe('the demo', () => {
         open.every((tier) => tier.held + tier.processing === 0)
       );
     }, 90_000);
-    const seen = events.backstage.log.map((entry: { event: string }) => entry.event);
-    expect(seen).toEqual(
+    expect([...log]).toEqual(
       expect.arrayContaining(['redis-wiped', 'counters-rebuilt', 'bank-down', 'bank-up']),
     );
     close();
